@@ -82,6 +82,11 @@ impl<const QUEUE_SIZE: usize> ConstGenericQueue<QUEUE_SIZE> {
 
     /// Dequeues expired timers and returns the next alarm time.
     pub fn next_expiration(&mut self, now: u64) -> u64 {
+        self.next_expiration_with(now, |_, _| {})
+    }
+
+    /// Like `next_expiration`, observing each expired timer immediately before waking its task.
+    pub fn next_expiration_with(&mut self, now: u64, mut on_expire: impl FnMut(u64, &Waker)) -> u64 {
         let mut next_alarm = u64::MAX;
 
         let mut i = 0;
@@ -89,6 +94,7 @@ impl<const QUEUE_SIZE: usize> ConstGenericQueue<QUEUE_SIZE> {
             let timer = &self.queue[i];
             if timer.at <= now {
                 let timer = self.queue.swap_remove(i);
+                on_expire(timer.at, &timer.waker);
                 timer.waker.wake();
             } else {
                 next_alarm = min(next_alarm, timer.at);
@@ -144,5 +150,57 @@ impl Queue {
     /// Dequeues expired timers and returns the next alarm time.
     pub fn next_expiration(&mut self, now: u64) -> u64 {
         self.queue.next_expiration(now)
+    }
+
+    /// Like `next_expiration`, observing each expired timer immediately before waking its task.
+    pub fn next_expiration_with(&mut self, now: u64, on_expire: impl FnMut(u64, &Waker)) -> u64 {
+        self.queue.next_expiration_with(now, on_expire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use self::std::sync::Arc;
+    use self::std::sync::atomic::{AtomicUsize, Ordering};
+    use self::std::task::Wake;
+
+    use super::*;
+
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn expiration_observer_runs_once_before_each_actual_wake() {
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut queue = ConstGenericQueue::<2>::new();
+        queue.schedule_wake(100, &waker);
+        let mut observed = 0;
+        assert_eq!(queue.next_expiration_with(99, |_, _| observed += 1), 100);
+        assert_eq!(observed, 0);
+        assert_eq!(
+            queue.next_expiration_with(100, |deadline, observed_waker| {
+                assert_eq!(deadline, 100);
+                assert!(observed_waker.will_wake(&waker));
+                assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+                observed += 1;
+            }),
+            u64::MAX
+        );
+        assert_eq!(observed, 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        queue.next_expiration_with(200, |_, _| observed += 1);
+        assert_eq!(observed, 1);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        queue.schedule_wake(300, &waker);
+        assert_eq!(queue.next_expiration(300), u64::MAX);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
     }
 }

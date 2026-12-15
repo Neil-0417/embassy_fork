@@ -95,7 +95,13 @@ impl State {
             return;
         }
         let now = self.now();
+        #[cfg(not(feature = "defmt"))]
         let next = self.queue.next_expiration(now);
+        #[cfg(feature = "defmt")]
+        let next = self.queue.next_expiration_with(now, |deadline, waker| {
+            // Driver::now() would reborrow the time driver's state here.
+            embassy_time::wake_trace::record_timer_wake(extend(now, read_counter()), deadline, waker);
+        });
         // Drain the queue only once per call, including in the ISR. If a
         // deadline passes during processing/programming, the next alarm will
         // service it. A fresh sample discounts queue processing time; saturate

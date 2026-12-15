@@ -474,7 +474,19 @@ impl Ticker {
                 self.expires_at += dur;
                 Poll::Ready(())
             } else {
+                #[cfg(feature = "defmt")]
+                let scheduled_at = (self.duration == Duration::from_secs(5)).then(|| Instant::now().as_ticks());
                 embassy_time_driver::schedule_wake(self.expires_at.as_ticks(), cx.waker());
+                #[cfg(feature = "defmt")]
+                if let Some(scheduled_at) = scheduled_at {
+                    crate::wake_trace::record_ticker(
+                        scheduled_at,
+                        self.expires_at.as_ticks(),
+                        self.duration.as_ticks(),
+                        self as *const _ as usize,
+                        cx.waker(),
+                    );
+                }
                 Poll::Pending
             }
         })

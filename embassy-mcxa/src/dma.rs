@@ -833,6 +833,44 @@ impl<'a> DmaChannel<'a> {
 }
 
 impl DmaChannel<'_> {
+    #[cfg(feature = "defmt")]
+    pub(crate) fn debug_snapshot(&self) -> DebugSnapshot {
+        DebugSnapshot::capture(self.tcd())
+    }
+
+    #[cfg(feature = "defmt")]
+    pub(crate) fn trace_interrupts(&self, enabled: bool) {
+        critical_section::with(|cs| {
+            let slot = &STATES[self.dma()][self.channel()].irq_trace;
+            let mut trace = slot.borrow(cs).get();
+            trace.enabled = enabled;
+            if enabled {
+                trace.snapshot = None;
+                trace.wake = None;
+            }
+            slot.borrow(cs).set(trace);
+        });
+    }
+
+    #[cfg(feature = "defmt")]
+    pub(crate) fn interrupt_snapshot(&self) -> Option<DebugSnapshot> {
+        critical_section::with(|cs| STATES[self.dma()][self.channel()].irq_trace.borrow(cs).get().snapshot)
+    }
+
+    #[cfg(feature = "defmt")]
+    pub(crate) fn interrupt_wake_snapshot(&self) -> Option<DebugWakeSnapshot> {
+        critical_section::with(|cs| STATES[self.dma()][self.channel()].irq_trace.borrow(cs).get().wake)
+    }
+
+    #[cfg(feature = "defmt")]
+    pub(crate) fn interrupt_status(&self) -> (bool, bool) {
+        let irq = self.channel.interrupt();
+        (
+            cortex_m::peripheral::NVIC::is_enabled(irq),
+            cortex_m::peripheral::NVIC::is_pending(irq),
+        )
+    }
+
     /// Reborrow the DmaChannel with a shorter lifetime.
     pub fn reborrow(&mut self) -> DmaChannel<'_> {
         DmaChannel {
@@ -2020,6 +2058,58 @@ struct Tcd {
     pub biter: u16,
 }
 
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy, defmt::Format)]
+pub(crate) struct DebugSnapshot {
+    at_us: u64,
+    csr: u32,
+    es: u32,
+    int: u32,
+    tcd_csr: u16,
+    citer: u16,
+    biter: u16,
+}
+
+#[cfg(feature = "defmt")]
+impl DebugSnapshot {
+    fn capture(tcd: pac::edma_tcd::Tcd) -> Self {
+        Self {
+            at_us: embassy_time::Instant::now().as_micros(),
+            csr: tcd.ch_csr().read().0,
+            es: tcd.ch_es().read().0,
+            int: tcd.ch_int().read().0,
+            tcd_csr: tcd.tcd_csr().read().0,
+            citer: tcd.tcd_citer_elinkno().read().citer(),
+            biter: tcd.tcd_biter_elinkno().read().biter(),
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy, defmt::Format)]
+pub(crate) struct DebugWakeSnapshot {
+    at_us: u64,
+    wait_cell: usize,
+    waiter_woken: bool,
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy)]
+struct IrqTrace {
+    enabled: bool,
+    snapshot: Option<DebugSnapshot>,
+    wake: Option<DebugWakeSnapshot>,
+}
+
+#[cfg(feature = "defmt")]
+impl IrqTrace {
+    fn record_wake(&mut self, wake: DebugWakeSnapshot) {
+        if self.enabled && self.wake.is_none() {
+            self.wake = Some(wake);
+        }
+    }
+}
+
 struct State {
     /// WaitCell for transfer complete interrupt
     waker: WaitCell,
@@ -2032,6 +2122,8 @@ struct State {
     peripheral_scatter_gather_active: AtomicBool,
     /// Set when final peripheral-paced SG completion is observed.
     peripheral_scatter_gather_done: AtomicBool,
+    #[cfg(feature = "defmt")]
+    irq_trace: critical_section::Mutex<core::cell::Cell<IrqTrace>>,
 }
 
 impl State {
@@ -2042,6 +2134,12 @@ impl State {
             ping_pong_status: AtomicU32::new(0),
             peripheral_scatter_gather_active: AtomicBool::new(false),
             peripheral_scatter_gather_done: AtomicBool::new(false),
+            #[cfg(feature = "defmt")]
+            irq_trace: critical_section::Mutex::new(core::cell::Cell::new(IrqTrace {
+                enabled: false,
+                snapshot: None,
+                wake: None,
+            })),
         }
     }
 }
@@ -2952,6 +3050,16 @@ pub(crate) unsafe fn on_interrupt(dma: usize, channel: usize) {
 
     let state = &STATES[dma][channel];
 
+    #[cfg(feature = "defmt")]
+    let tracing = critical_section::with(|cs| {
+        let mut trace = state.irq_trace.borrow(cs).get();
+        if trace.enabled && trace.snapshot.is_none() {
+            trace.snapshot = Some(DebugSnapshot::capture(t));
+            state.irq_trace.borrow(cs).set(trace);
+        }
+        trace.enabled
+    });
+
     if ping_pong_status(dma, channel).is_some() {
         // Clear the observed boundary before sampling progress. If another
         // boundary occurs while this ISR runs, hardware will latch CH_INT again
@@ -3034,7 +3142,21 @@ pub(crate) unsafe fn on_interrupt(dma: usize, channel: usize) {
     // If the transfer is done or if we're in peripheral
     if wake {
         crate::perf_counters::incr_interrupt_edma0_wake();
-        waker(dma, channel).wake();
+        #[cfg(feature = "defmt")]
+        let wake_at_us = tracing.then(|| embassy_time::Instant::now().as_micros());
+        let _waiter_woken = waker(dma, channel).wake();
+        #[cfg(feature = "defmt")]
+        if let Some(at_us) = wake_at_us {
+            critical_section::with(|cs| {
+                let mut trace = state.irq_trace.borrow(cs).get();
+                trace.record_wake(DebugWakeSnapshot {
+                    at_us,
+                    wait_cell: waker(dma, channel) as *const _ as usize,
+                    waiter_woken: _waiter_woken,
+                });
+                state.irq_trace.borrow(cs).set(trace);
+            });
+        }
     }
 }
 
@@ -3066,3 +3188,47 @@ macro_rules! impl_dma_interrupt_handler {
 // "in-band" DMA interrupt binding with `bind_interrupts!`.
 pub(crate) static CALLBACKS: [[AtomicPtr<()>; DMA_CHANNEL_COUNT]; DMA_INSTANCE_COUNT] =
     [const { [const { AtomicPtr::new(core::ptr::null_mut()) }; DMA_CHANNEL_COUNT] }; DMA_INSTANCE_COUNT];
+
+#[cfg(all(test, feature = "defmt"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn irq_trace_keeps_first_wake_even_when_no_waiter_was_woken() {
+        let mut trace = IrqTrace {
+            enabled: true,
+            snapshot: None,
+            wake: None,
+        };
+        trace.record_wake(DebugWakeSnapshot {
+            at_us: 100,
+            wait_cell: 1,
+            waiter_woken: false,
+        });
+        trace.record_wake(DebugWakeSnapshot {
+            at_us: 200,
+            wait_cell: 2,
+            waiter_woken: true,
+        });
+
+        let wake = trace.wake.unwrap();
+        assert_eq!((wake.at_us, wake.wait_cell), (100, 1));
+        assert!(!wake.waiter_woken);
+    }
+
+    #[test]
+    fn disabled_irq_trace_ignores_wake_result() {
+        let mut trace = IrqTrace {
+            enabled: false,
+            snapshot: None,
+            wake: None,
+        };
+        trace.record_wake(DebugWakeSnapshot {
+            at_us: 100,
+            wait_cell: 1,
+            waiter_woken: true,
+        });
+
+        assert!(trace.wake.is_none());
+    }
+}

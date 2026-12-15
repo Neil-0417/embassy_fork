@@ -46,4 +46,9 @@ impl Queue {
     pub fn next_expiration(&mut self, now: u64) -> u64 {
         self.queue.next_expiration(now)
     }
+
+    /// Like `next_expiration`, observing each expired timer immediately before waking its task.
+    pub fn next_expiration_with(&mut self, now: u64, on_expire: impl FnMut(u64, &Waker)) -> u64 {
+        self.queue.next_expiration_with(now, on_expire)
+    }
 }

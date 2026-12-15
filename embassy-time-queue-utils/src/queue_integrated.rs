@@ -112,12 +112,18 @@ impl Queue {
     /// The provided callback will be called for each expired task. Tasks that never expire
     /// will be removed, but the callback will not be called.
     pub fn next_expiration(&mut self, now: u64) -> u64 {
+        self.next_expiration_with(now, |_, _| {})
+    }
+
+    /// Like `next_expiration`, observing each expired timer immediately before waking its task.
+    pub fn next_expiration_with(&mut self, now: u64, mut on_expire: impl FnMut(u64, &Waker)) -> u64 {
         let mut next_expiration = u64::MAX;
 
         self.retain(|item| {
             if item.expires_at <= now {
                 // Timer expired, process task.
                 if let Some(waker) = item.waker.take() {
+                    on_expire(item.expires_at, &waker);
                     waker.wake();
                 }
                 false

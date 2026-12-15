@@ -127,6 +127,162 @@ impl From<crate::dma::InvalidParameters> for IOError {
     }
 }
 
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy, Default, defmt::Format)]
+struct DebugSnapshot {
+    at_us: u64,
+    mcr: u32,
+    msr: u32,
+    mier: u32,
+    mfcr: u32,
+    mfsr: u32,
+    mder: u32,
+    mcfgr1: u32,
+}
+
+#[cfg(feature = "defmt")]
+impl DebugSnapshot {
+    fn capture(info: &Info) -> Self {
+        let regs = info.regs();
+        Self {
+            at_us: embassy_time::Instant::now().as_micros(),
+            mcr: regs.mcr().read().0,
+            msr: regs.msr().read().0,
+            mier: regs.mier().read().0,
+            mfcr: regs.mfcr().read().0,
+            mfsr: regs.mfsr().read().0,
+            mder: regs.mder().read().0,
+            mcfgr1: regs.mcfgr1().read().0,
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy, defmt::Format)]
+pub(crate) struct IrqTrace {
+    enabled: bool,
+    error_irq: Option<DebugSnapshot>,
+    stop_irq: Option<DebugSnapshot>,
+    stop_queued: Option<DebugSnapshot>,
+    stop_observed: Option<DebugSnapshot>,
+}
+
+#[cfg(feature = "defmt")]
+impl IrqTrace {
+    pub(crate) const fn new() -> Self {
+        Self {
+            enabled: false,
+            error_irq: None,
+            stop_irq: None,
+            stop_queued: None,
+            stop_observed: None,
+        }
+    }
+
+    fn record_irq(&mut self, snapshot: DebugSnapshot) {
+        if !self.enabled {
+            return;
+        }
+        let msr = Msr(snapshot.msr);
+        let error = msr.ndf() == Ndf::IntYes
+            || msr.alf() == Alf::IntYes
+            || msr.fef() == MsrFef::IntYes
+            || msr.pltf() == Pltf::IntYes;
+        if error && self.error_irq.is_none() {
+            self.error_irq = Some(snapshot);
+        }
+        if msr.sdf() == MsrSdf::IntYes && self.stop_irq.is_none() {
+            self.stop_irq = Some(snapshot);
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl Info {
+    fn trace_interrupts(&self, enabled: bool) {
+        critical_section::with(|cs| {
+            if enabled {
+                self.irq_trace.borrow(cs).set(IrqTrace {
+                    enabled: true,
+                    ..IrqTrace::new()
+                });
+            } else {
+                let mut trace = self.irq_trace.borrow(cs).get();
+                trace.enabled = false;
+                self.irq_trace.borrow(cs).set(trace);
+            }
+        });
+    }
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy, defmt::Format)]
+struct TxSnapshot {
+    i2c: DebugSnapshot,
+    dma: crate::dma::DebugSnapshot,
+    primask: u8,
+    basepri: u8,
+    dma_irq_enabled: bool,
+    dma_irq_pending: bool,
+}
+
+#[cfg(feature = "defmt")]
+impl TxSnapshot {
+    fn capture(info: &Info, channel: &DmaChannel<'_>) -> Self {
+        let (dma_irq_enabled, dma_irq_pending) = channel.interrupt_status();
+        Self {
+            i2c: DebugSnapshot::capture(info),
+            dma: channel.debug_snapshot(),
+            primask: cortex_m::register::primask::read() as u8,
+            basepri: cortex_m::register::basepri::read(),
+            dma_irq_enabled,
+            dma_irq_pending,
+        }
+    }
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Clone, Copy)]
+struct TxPollSnapshot {
+    at_us: u64,
+    dma_wait: core::task::Poll<Result<(), maitake_sync::wait_cell::PollWaitError>>,
+    i2c_wait: core::task::Poll<Result<(), maitake_sync::wait_cell::PollWaitError>>,
+    dma_done_at_return: Option<bool>,
+    waker_data: usize,
+    waker_vtable: usize,
+    dma_wait_cell: usize,
+}
+
+#[cfg(feature = "defmt")]
+#[derive(Default)]
+struct TxTrace {
+    chunk: usize,
+    polls: u32,
+    last_poll_us: u64,
+    max_poll_gap_us: u64,
+    wait_ready: (bool, bool),
+    armed: Option<TxSnapshot>,
+    first_poll: Option<TxPollSnapshot>,
+    timer_trace: Option<embassy_time::wake_trace::Guard>,
+    timer_events: Option<embassy_time::wake_trace::Snapshot>,
+    last_waker: Option<(usize, usize)>,
+    last_poll: Option<TxSnapshot>,
+    before_cleanup: Option<TxSnapshot>,
+    after_cleanup: Option<TxSnapshot>,
+}
+
+#[cfg(feature = "defmt")]
+impl TxTrace {
+    fn record_poll(&mut self, poll: TxPollSnapshot) {
+        self.polls = self.polls.wrapping_add(1);
+        self.max_poll_gap_us = self.max_poll_gap_us.max(poll.at_us.saturating_sub(self.last_poll_us));
+        self.last_poll_us = poll.at_us;
+        self.wait_ready = (poll.dma_wait.is_ready(), poll.i2c_wait.is_ready());
+        self.last_waker = Some((poll.waker_data, poll.waker_vtable));
+        self.first_poll.get_or_insert(poll);
+    }
+}
+
 /// I2C interrupt handler.
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
@@ -135,7 +291,17 @@ pub struct InterruptHandler<T: Instance> {
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         T::PERF_INT_INCR();
-        if T::info().regs().mier().read().0 != 0 {
+        let mier = T::info().regs().mier().read().0;
+        #[cfg(feature = "defmt")]
+        critical_section::with(|cs| {
+            let info = T::info();
+            let mut trace = info.irq_trace.borrow(cs).get();
+            if trace.enabled {
+                trace.record_irq(DebugSnapshot::capture(info));
+                info.irq_trace.borrow(cs).set(trace);
+            }
+        });
+        if mier != 0 {
             T::info().regs().mier().write(|w| {
                 w.set_tdie(false);
                 w.set_rdie(false);
@@ -851,6 +1017,14 @@ impl<'d, M: Mode> I2c<'d, M> {
         let msr = self.info.regs().msr().read();
 
         if msr.sdf() == MsrSdf::IntYes {
+            #[cfg(feature = "defmt")]
+            critical_section::with(|cs| {
+                let mut trace = self.info.irq_trace.borrow(cs).get();
+                if trace.enabled && trace.stop_observed.is_none() {
+                    trace.stop_observed = Some(DebugSnapshot::capture(self.info));
+                    self.info.irq_trace.borrow(cs).set(trace);
+                }
+            });
             return true;
         }
 
@@ -885,6 +1059,24 @@ impl<'d, M: Mode> I2c<'d, M> {
     fn status_and_act(&self) -> Result<(), IOError> {
         let msr = self.info.regs().msr().read();
         let status = self.parse_status(&msr);
+
+        #[cfg(feature = "defmt")]
+        if let Err(error) = status {
+            let at_us = embassy_time::Instant::now().as_micros();
+            let mier = self.info.regs().mier().read().0;
+            let mfsr = self.info.regs().mfsr().read().0;
+            let mder = self.info.regs().mder().read().0;
+            defmt::error!(
+                "MCXA I2C status error base={:#X} at_us={} error={:?} msr={:#X} mier={:#X} mfsr={:#X} mder={:#X}",
+                self.info.regs().as_ptr() as usize,
+                at_us,
+                error,
+                msr.0,
+                mier,
+                mfsr,
+                mder
+            );
+        }
 
         if let Err(IOError::AddressNack) = status {
             // According to the Reference Manual, section 40.7.1.5
@@ -949,6 +1141,16 @@ impl<'d, M: Mode> I2c<'d, M> {
             w.set_data(data);
             w.set_cmd(cmd);
         });
+        #[cfg(feature = "defmt")]
+        if cmd == Cmd::STOP {
+            critical_section::with(|cs| {
+                let mut trace = self.info.irq_trace.borrow(cs).get();
+                if trace.enabled && trace.stop_queued.is_none() {
+                    trace.stop_queued = Some(DebugSnapshot::capture(self.info));
+                    self.info.irq_trace.borrow(cs).set(trace);
+                }
+            });
+        }
     }
 
     /// Prepares an appropriate Start condition on bus by issuing a
@@ -1667,111 +1869,320 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
     }
 
     async fn async_write_internal(&mut self, address: u8, write: &[u8], send_stop: SendStop) -> Result<(), IOError> {
-        self.async_start(address, false).await?;
-
-        // Usually, embassy HALs error out with an empty write,
-        // however empty writes are useful for writing I2C scanning
-        // logic through write probing. That is, we send a start with
-        // R/w bit cleared, but instead of writing any data, just send
-        // the stop onto the bus. This has the effect of checking if
-        // the resulting address got an ACK but causing no
-        // side-effects to the device on the other end.
-        //
-        // Because of this, we are not going to error out in case of
-        // empty writes.
-        if write.is_empty() {
-            #[cfg(feature = "defmt")]
-            defmt::trace!("Empty write, write probing?");
-            if send_stop == SendStop::Yes {
-                self.async_stop().await?;
-            }
-            return Ok(());
-        }
-
-        // Stop DMA before controller remediation so it cannot refill the
-        // command FIFO after the FIFO reset.
-        let on_drop = DropGuard::new((), |()| {
-            self.info.regs().mder().modify(|w| w.set_tdde(false));
-            self.mode.tx_dma.stop();
-            self.remediation();
+        #[cfg(feature = "defmt")]
+        let started = embassy_time::Instant::now();
+        #[cfg(feature = "defmt")]
+        let mut trace = (address == 0x77).then(TxTrace::default);
+        #[cfg(feature = "defmt")]
+        self.info.trace_interrupts(trace.is_some());
+        #[cfg(feature = "defmt")]
+        self.mode.tx_dma.trace_interrupts(trace.is_some());
+        #[cfg(feature = "defmt")]
+        let _trace_guard = DropGuard::new((self.info, &self.mode.tx_dma), |(info, dma)| {
+            info.trace_interrupts(false);
+            dma.trace_interrupts(false);
         });
 
-        for chunk in write.chunks(DMA_MAX_TRANSFER_SIZE) {
-            let peri_addr = self.info.regs().mtdr().as_ptr() as *mut u8;
-
-            unsafe {
-                // Clean up channel state
-                self.mode.tx_dma.disable_request();
-                self.mode.tx_dma.clear_done();
-                self.mode.tx_dma.clear_interrupt();
-
-                // Set DMA request source from instance type (type-safe)
-                self.mode.tx_dma.set_request_source(self.mode.tx_request);
-
-                // Configure TCD for memory-to-peripheral transfer
-                self.mode.tx_dma.setup_write_to_peripheral(
-                    chunk,
-                    peri_addr,
-                    false,
-                    TransferOptions::COMPLETE_INTERRUPT,
-                )?;
-
-                // Enable I2C TX DMA request
-                self.info.regs().mder().modify(|w| w.set_tdde(true));
-
-                // Enable DMA channel request
-                self.mode.tx_dma.enable_request();
-            }
-
-            // Wait for DMA completion or an I2C bus error. A data NACK can
-            // stop peripheral DMA requests before the transfer completes, so
-            // waiting only for DMA would leave this future pending forever.
-            let result = core::future::poll_fn(|cx| {
-                let _ = self.mode.tx_dma.wait_cell().poll_wait(cx);
-                let _ = self.info.wait_cell().poll_wait(cx);
-
-                if let Err(error) = self.status() {
-                    return core::task::Poll::Ready(Err(error));
-                }
-
-                // The shared I2C ISR disables MIER after every interrupt.
-                // Re-arm all bus-error sources on each poll.
-                self.info.regs().mier().write(|w| {
-                    w.set_ndie(true);
-                    w.set_alie(true);
-                    w.set_feie(true);
-                    w.set_pltie(true);
-                });
-
-                if self.mode.tx_dma.is_done() {
-                    core::task::Poll::Ready(Ok(()))
-                } else {
-                    core::task::Poll::Pending
-                }
-            })
-            .await;
-
-            // Ensure DMA writes are visible to CPU
-            cortex_m::asm::dsb();
-            // Cleanup
-            self.info.regs().mder().modify(|w| w.set_tdde(false));
-            self.mode.tx_dma.stop();
-
-            if let Err(error) = result {
-                self.remediation();
-                DropGuard::dismiss(on_drop);
+        let result = async {
+            if let Err(error) = self.async_start(address, false).await {
+                #[cfg(feature = "defmt")]
+                defmt::error!(
+                    "MCXA I2C DMA TX failed phase=start_wait base={:#X} address={:#X} len={} elapsed_us={} error={:?}",
+                    self.info.regs().as_ptr() as usize,
+                    address,
+                    write.len(),
+                    started.elapsed().as_micros(),
+                    error
+                );
                 return Err(error);
             }
+
+            // Usually, embassy HALs error out with an empty write,
+            // however empty writes are useful for writing I2C scanning
+            // logic through write probing. That is, we send a start with
+            // R/w bit cleared, but instead of writing any data, just send
+            // the stop onto the bus. This has the effect of checking if
+            // the resulting address got an ACK but causing no
+            // side-effects to the device on the other end.
+            //
+            // Because of this, we are not going to error out in case of
+            // empty writes.
+            if write.is_empty() {
+                #[cfg(feature = "defmt")]
+                defmt::trace!("Empty write, write probing?");
+                if send_stop == SendStop::Yes {
+                    self.async_stop().await?;
+                }
+                return Ok(());
+            }
+
+            // Stop DMA before controller remediation so it cannot refill the
+            // command FIFO after the FIFO reset.
+            let on_drop = DropGuard::new((), |()| {
+                self.info.regs().mder().modify(|w| w.set_tdde(false));
+                self.mode.tx_dma.stop();
+                self.remediation();
+            });
+
+            for (_chunk_index, chunk) in write.chunks(DMA_MAX_TRANSFER_SIZE).enumerate() {
+                #[cfg(feature = "defmt")]
+                let mut last_poll_us = embassy_time::Instant::now().as_micros();
+                #[cfg(feature = "defmt")]
+                let mut previous_ready = (false, false);
+                #[cfg(feature = "defmt")]
+                let mut polls = 0u32;
+                let peri_addr = self.info.regs().mtdr().as_ptr() as *mut u8;
+
+                unsafe {
+                    // Clean up channel state
+                    self.mode.tx_dma.disable_request();
+                    self.mode.tx_dma.clear_done();
+                    self.mode.tx_dma.clear_interrupt();
+
+                    // Set DMA request source from instance type (type-safe)
+                    self.mode.tx_dma.set_request_source(self.mode.tx_request);
+
+                    // Configure TCD for memory-to-peripheral transfer
+                    self.mode.tx_dma.setup_write_to_peripheral(
+                        chunk,
+                        peri_addr,
+                        false,
+                        TransferOptions::COMPLETE_INTERRUPT,
+                    )?;
+
+                    #[cfg(feature = "defmt")]
+                    if let Some(trace) = &mut trace {
+                        self.mode.tx_dma.trace_interrupts(true);
+                        trace.chunk = _chunk_index;
+                        trace.armed = Some(TxSnapshot::capture(self.info, &self.mode.tx_dma));
+                        trace.first_poll = None;
+                        trace.timer_trace = None;
+                        trace.timer_events = None;
+                        trace.last_poll_us = embassy_time::Instant::now().as_micros();
+                    }
+
+                    // Enable I2C TX DMA request
+                    self.info.regs().mder().modify(|w| w.set_tdde(true));
+
+                    // Enable DMA channel request
+                    self.mode.tx_dma.enable_request();
+                }
+
+                // Wait for DMA completion or an I2C bus error. A data NACK can
+                // stop peripheral DMA requests before the transfer completes, so
+                // waiting only for DMA would leave this future pending forever.
+                let result = core::future::poll_fn(|cx| {
+                    let _dma_wait = self.mode.tx_dma.wait_cell().poll_wait(cx);
+                    let _i2c_wait = self.info.wait_cell().poll_wait(cx);
+                    #[cfg(feature = "defmt")]
+                    let now_us = embassy_time::Instant::now().as_micros();
+                    #[cfg(feature = "defmt")]
+                    {
+                        polls = polls.wrapping_add(1);
+                        if let Some(trace) = &mut trace {
+                            if polls == 1 {
+                                trace.timer_trace = Some(embassy_time::wake_trace::Guard::begin(cx.waker(), now_us));
+                            }
+                            trace.record_poll(TxPollSnapshot {
+                                at_us: now_us,
+                                dma_wait: _dma_wait,
+                                i2c_wait: _i2c_wait,
+                                dma_done_at_return: None,
+                                waker_data: cx.waker().data() as usize,
+                                waker_vtable: cx.waker().vtable() as *const _ as usize,
+                                dma_wait_cell: self.mode.tx_dma.wait_cell() as *const _ as usize,
+                            });
+                            trace.last_poll = Some(TxSnapshot::capture(self.info, &self.mode.tx_dma));
+                        }
+                    }
+
+                    if let Err(error) = self.status() {
+                        #[cfg(feature = "defmt")]
+                        {
+                            let tcd = self.mode.tx_dma.tcd();
+                            // Snapshot before logging or remediation can change the hardware state.
+                            let msr = self.info.regs().msr().read().0;
+                            let mier = self.info.regs().mier().read().0;
+                            let mfsr = self.info.regs().mfsr().read().0;
+                            let mder = self.info.regs().mder().read().0;
+                            let dma_csr = tcd.ch_csr().read().0;
+                            let dma_es = tcd.ch_es().read().0;
+                            let dma_int = tcd.ch_int().read().0;
+                            let remaining = tcd.tcd_citer_elinkno().read().citer();
+                            defmt::error!(
+                                "MCXA I2C DMA TX failed phase=data base={:#X} address={:#X} len={} chunk_len={} at_us={} elapsed_us={} error={:?}",
+                                self.info.regs().as_ptr() as usize,
+                                address,
+                                write.len(),
+                                chunk.len(),
+                                now_us,
+                                now_us.saturating_sub(started.as_micros()),
+                                error
+                            );
+                            defmt::error!(
+                                "MCXA I2C DMA TX snapshot msr={:#X} mier={:#X} mfsr={:#X} mder={:#X} dma={} channel={} csr={:#X} es={:#X} int={:#X} remaining={}",
+                                msr,
+                                mier,
+                                mfsr,
+                                mder,
+                                self.mode.tx_dma.dma(),
+                                self.mode.tx_dma.channel(),
+                                dma_csr,
+                                dma_es,
+                                dma_int,
+                                remaining
+                            );
+                            defmt::error!(
+                                "MCXA I2C DMA TX wake polls={} poll_gap_us={} previous_dma_ready={} previous_i2c_ready={} dma_wait={:?} i2c_wait={:?}",
+                                polls,
+                                now_us.saturating_sub(last_poll_us),
+                                previous_ready.0,
+                                previous_ready.1,
+                                defmt::Debug2Format(&_dma_wait),
+                                defmt::Debug2Format(&_i2c_wait)
+                            );
+                        }
+                        return core::task::Poll::Ready(Err(error));
+                    }
+                    #[cfg(feature = "defmt")]
+                    {
+                        last_poll_us = now_us;
+                        previous_ready = (_dma_wait.is_ready(), _i2c_wait.is_ready());
+                    }
+
+                    // The shared I2C ISR disables MIER after every interrupt.
+                    // Re-arm all bus-error sources on each poll.
+                    self.info.regs().mier().write(|w| {
+                        w.set_ndie(true);
+                        w.set_alie(true);
+                        w.set_feie(true);
+                        w.set_pltie(true);
+                    });
+
+                    let dma_done = self.mode.tx_dma.is_done();
+                    #[cfg(feature = "defmt")]
+                    if polls == 1
+                        && let Some(first_poll) = trace.as_mut().and_then(|trace| trace.first_poll.as_mut())
+                    {
+                        first_poll.dma_done_at_return = Some(dma_done);
+                    }
+                    if dma_done {
+                        core::task::Poll::Ready(Ok(()))
+                    } else {
+                        core::task::Poll::Pending
+                    }
+                })
+                .await;
+
+                #[cfg(feature = "defmt")]
+                if let Some(trace) = &mut trace {
+                    trace.timer_events = trace.timer_trace.take().map(|guard| guard.snapshot());
+                    trace.before_cleanup = Some(TxSnapshot::capture(self.info, &self.mode.tx_dma));
+                }
+
+                // Ensure DMA writes are visible to CPU
+                cortex_m::asm::dsb();
+                // Cleanup
+                self.info.regs().mder().modify(|w| w.set_tdde(false));
+                self.mode.tx_dma.stop();
+
+                #[cfg(feature = "defmt")]
+                if let Some(trace) = &mut trace {
+                    trace.after_cleanup = Some(TxSnapshot::capture(self.info, &self.mode.tx_dma));
+                }
+
+                if let Err(error) = result {
+                    self.remediation();
+                    DropGuard::dismiss(on_drop);
+                    return Err(error);
+                }
+            }
+
+            if send_stop == SendStop::Yes {
+                if let Err(error) = self.async_stop().await {
+                    #[cfg(feature = "defmt")]
+                    defmt::error!(
+                        "MCXA I2C DMA TX failed phase=stop_wait base={:#X} address={:#X} len={} elapsed_us={} error={:?}",
+                        self.info.regs().as_ptr() as usize,
+                        address,
+                        write.len(),
+                        started.elapsed().as_micros(),
+                        error
+                    );
+                    return Err(error);
+                }
+            }
+
+            // dismiss it if the future is not dropped
+            DropGuard::dismiss(on_drop);
+
+            Ok(())
+        }.await;
+
+        #[cfg(feature = "defmt")]
+        if let Some(trace) = &trace {
+            let elapsed_us = started.elapsed().as_micros();
+            if result.is_err() || elapsed_us >= 10_000 {
+                let finished = TxSnapshot::capture(self.info, &self.mode.tx_dma);
+                let irq_trace = critical_section::with(|cs| self.info.irq_trace.borrow(cs).get());
+                let dma_irq = self.mode.tx_dma.interrupt_snapshot();
+                let dma_wake = self.mode.tx_dma.interrupt_wake_snapshot();
+                defmt::warn!(
+                    "MCXA I2C DMA TX timeline base={:#X} address={:#X} len={} dma={} channel={} start_us={} elapsed_us={} result={:?} last_chunk={} polls={} max_poll_gap_us={} wait_ready={:?}",
+                    self.info.regs().as_ptr() as usize,
+                    address,
+                    write.len(),
+                    self.mode.tx_dma.dma(),
+                    self.mode.tx_dma.channel(),
+                    started.as_micros(),
+                    elapsed_us,
+                    defmt::Debug2Format(&result),
+                    trace.chunk,
+                    trace.polls,
+                    trace.max_poll_gap_us,
+                    trace.wait_ready
+                );
+                defmt::warn!("MCXA I2C DMA TX timeline stage=dma_armed snapshot={:?}", trace.armed);
+                if let Some(first_poll) = trace.first_poll {
+                    defmt::warn!(
+                        "MCXA I2C DMA TX timeline stage=first_poll at_us={} dma_wait={:?} i2c_wait={:?} dma_done_at_return={:?} waker_data={:#X} waker_vtable={:#X} dma_wait_cell={:#X}",
+                        first_poll.at_us,
+                        defmt::Debug2Format(&first_poll.dma_wait),
+                        defmt::Debug2Format(&first_poll.i2c_wait),
+                        first_poll.dma_done_at_return,
+                        first_poll.waker_data,
+                        first_poll.waker_vtable,
+                        first_poll.dma_wait_cell
+                    );
+                } else {
+                    defmt::warn!("MCXA I2C DMA TX timeline stage=first_poll snapshot=None");
+                }
+                defmt::warn!("MCXA I2C DMA TX timeline stage=dma_irq snapshot={:?}", dma_irq);
+                defmt::warn!("MCXA I2C DMA TX timeline stage=dma_wake snapshot={:?}", dma_wake);
+                defmt::warn!(
+                    "MCXA I2C DMA TX timeline stage=timer_wake tick_hz={} snapshot={:?}",
+                    embassy_time_driver::TICK_HZ,
+                    trace.timer_events
+                );
+                defmt::warn!(
+                    "MCXA I2C DMA TX timeline stage=task_poll waker={:?} snapshot={:?}",
+                    trace.last_waker,
+                    trace.last_poll
+                );
+                defmt::warn!(
+                    "MCXA I2C DMA TX timeline stage=before_cleanup snapshot={:?}",
+                    trace.before_cleanup
+                );
+                defmt::warn!(
+                    "MCXA I2C DMA TX timeline stage=after_cleanup snapshot={:?}",
+                    trace.after_cleanup
+                );
+                defmt::warn!("MCXA I2C DMA TX timeline stage=i2c_events snapshot={:?}", irq_trace);
+                defmt::warn!("MCXA I2C DMA TX timeline stage=finished snapshot={:?}", finished);
+            }
         }
 
-        if send_stop == SendStop::Yes {
-            self.async_stop().await?;
-        }
-
-        // dismiss it if the future is not dropped
-        DropGuard::dismiss(on_drop);
-
-        Ok(())
+        result
     }
 }
 
@@ -1950,6 +2361,95 @@ impl<'d, M: Mode> embassy_embedded_hal::SetConfig for I2c<'d, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "defmt")]
+    #[test]
+    fn tx_trace_keeps_first_poll_when_later_poll_completes() {
+        use core::task::Poll;
+
+        let mut trace = TxTrace {
+            last_poll_us: 90,
+            ..TxTrace::default()
+        };
+        let first = TxPollSnapshot {
+            at_us: 100,
+            dma_wait: Poll::Ready(Ok(())),
+            i2c_wait: Poll::Pending,
+            dma_done_at_return: Some(false),
+            waker_data: 1,
+            waker_vtable: 2,
+            dma_wait_cell: 3,
+        };
+        trace.record_poll(first);
+        trace.record_poll(TxPollSnapshot {
+            at_us: 200,
+            dma_wait: Poll::Pending,
+            i2c_wait: Poll::Ready(Err(maitake_sync::wait_cell::PollWaitError::Busy)),
+            dma_done_at_return: Some(true),
+            waker_data: 4,
+            ..first
+        });
+
+        let captured = trace.first_poll.unwrap();
+        assert_eq!(captured.at_us, 100);
+        assert_eq!(captured.dma_wait, Poll::Ready(Ok(())));
+        assert_eq!(captured.dma_done_at_return, Some(false));
+        assert_eq!(
+            (captured.waker_data, captured.waker_vtable, captured.dma_wait_cell),
+            (1, 2, 3)
+        );
+        assert_eq!(trace.polls, 2);
+        assert_eq!(trace.max_poll_gap_us, 100);
+        assert_eq!(trace.wait_ready, (false, true));
+    }
+
+    #[cfg(feature = "defmt")]
+    #[test]
+    fn irq_trace_keeps_first_error_and_stop_before_cleanup() {
+        let mut trace = IrqTrace {
+            enabled: true,
+            ..IrqTrace::new()
+        };
+        let mut msr = Msr(0);
+        msr.set_ndf(Ndf::IntYes);
+        trace.record_irq(DebugSnapshot {
+            at_us: 100,
+            msr: msr.0,
+            mfsr: 1,
+            ..DebugSnapshot::default()
+        });
+        msr.set_sdf(MsrSdf::IntYes);
+        trace.record_irq(DebugSnapshot {
+            at_us: 200,
+            msr: msr.0,
+            ..DebugSnapshot::default()
+        });
+        trace.record_irq(DebugSnapshot {
+            at_us: 300,
+            msr: msr.0,
+            ..DebugSnapshot::default()
+        });
+
+        let error = trace.error_irq.unwrap();
+        assert_eq!((error.at_us, error.mfsr), (100, 1));
+        assert_eq!(trace.stop_irq.unwrap().at_us, 200);
+    }
+
+    #[cfg(feature = "defmt")]
+    #[test]
+    fn disabled_irq_trace_ignores_interrupts() {
+        let mut trace = IrqTrace::new();
+        let mut msr = Msr(0);
+        msr.set_ndf(Ndf::IntYes);
+        msr.set_sdf(MsrSdf::IntYes);
+        trace.record_irq(DebugSnapshot {
+            msr: msr.0,
+            ..DebugSnapshot::default()
+        });
+
+        assert!(trace.error_irq.is_none());
+        assert!(trace.stop_irq.is_none());
+    }
 
     #[test]
     fn duty_cycle_validation_depends_on_speed() {

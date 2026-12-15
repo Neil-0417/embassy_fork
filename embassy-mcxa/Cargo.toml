@@ -145,7 +145,7 @@ time-driver-lptmr = ["rt"]
 
 # Base defmt feature enables core + panic handler
 # Use with one logger feature: defmt-rtt (preferred) or defmt-uart (fallback)
-defmt = ["dep:defmt", "nxp-pac/defmt"]
+defmt = ["dep:defmt", "nxp-pac/defmt", "embassy-time/defmt"]
 
 # Enable optional embedded-mcu-hal traits
 embedded-mcu-hal = ["dep:embedded-mcu-hal"]

@@ -17,6 +17,10 @@ mod duration;
 mod instant;
 mod timer;
 
+#[cfg(feature = "defmt")]
+#[doc(hidden)]
+pub mod wake_trace;
+
 #[cfg(feature = "mock-driver")]
 mod driver_mock;
 
