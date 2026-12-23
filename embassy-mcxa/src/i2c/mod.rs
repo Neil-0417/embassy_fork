@@ -10,6 +10,7 @@ use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
 
 pub mod controller;
+mod recovery_snapshot;
 pub mod target;
 
 pub(crate) mod sealed {

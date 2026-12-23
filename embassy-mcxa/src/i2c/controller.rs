@@ -61,12 +61,14 @@
 //! }
 //! ```
 
+use core::cell::Cell;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
 
 use embassy_hal_internal::Peri;
 
+use super::recovery_snapshot::{Capture, I2C_RECOVERY_SNAPSHOT, Metadata, Source, Stage};
 use super::{Async, AsyncMode, Blocking, Dma, Info, Instance, Mode, SclPin, SdaPin};
 use crate::clocks::periph_helpers::{Div4, Lpi2cClockSel, Lpi2cConfig};
 use crate::clocks::{ClockError, PoweredClock, WakeGuard, enable_and_reset};
@@ -778,25 +780,107 @@ impl<'d, M: Mode> I2c<'d, M> {
     }
 
     fn remediation(&self) {
+        let mut snapshot = self.begin_recovery_snapshot(Source::InterruptDrop, 0, 0);
+        self.record_recovery_snapshot(&mut snapshot, Stage::Entry, None);
+        self.remediation_with_snapshot(&mut snapshot, None);
+    }
+
+    fn begin_recovery_snapshot(
+        &self,
+        source: Source,
+        length: usize,
+        receive_queued: usize,
+    ) -> Option<Capture<'static>> {
+        let regs = self.info.regs();
+        I2C_RECOVERY_SNAPSHOT.begin(
+            Metadata {
+                base: regs.as_ptr() as u32,
+                source,
+                length: length as u32,
+                receive_queued: receive_queued as u32,
+                param: regs.param().read().0,
+                mcfgr1: regs.mcfgr1().read().0,
+                mcfgr3: regs.mcfgr3().read().0,
+                time_available: cfg!(any(time_driver_ostimer, time_driver_lptmr)),
+            },
+            Self::snapshot_time_us(),
+        )
+    }
+
+    fn snapshot_time_us() -> u64 {
+        #[cfg(any(time_driver_ostimer, time_driver_lptmr))]
+        {
+            embassy_time::Instant::now().as_micros()
+        }
+        #[cfg(not(any(time_driver_ostimer, time_driver_lptmr)))]
+        {
+            0
+        }
+    }
+
+    fn record_recovery_snapshot(&self, snapshot: &mut Option<Capture<'_>>, stage: Stage, dma: Option<&DmaChannel<'_>>) {
+        let Some(snapshot) = snapshot else { return };
+        let now_us = Self::snapshot_time_us();
+        let regs = self.info.regs();
+        let i2c = [
+            regs.msr().read().0,
+            regs.mfsr().read().0,
+            regs.mcr().read().0,
+            regs.mier().read().0,
+            regs.mder().read().0,
+        ];
+        let dma = dma.map_or([0; 8], |dma| {
+            let tcd = dma.tcd();
+            [
+                tcd.as_ptr() as u32,
+                tcd.ch_csr().read().0,
+                u32::from(tcd.tcd_csr().read().0),
+                tcd.ch_es().read().0,
+                u32::from(tcd.tcd_citer_elinkno().read().citer()),
+                u32::from(tcd.tcd_biter_elinkno().read().biter()),
+                tcd.tcd_nbytes_mloffno().read().0,
+                ((dma.dma() as u32) << 16) | dma.channel() as u32,
+            ]
+        });
+        snapshot.record(stage, now_us, i2c, dma);
+    }
+
+    fn remediation_with_snapshot(&self, snapshot: &mut Option<Capture<'_>>, dma: Option<&DmaChannel<'_>>) {
         #[cfg(feature = "defmt")]
-        defmt::trace!("Future dropped, recovering controller",);
+        {
+            let regs = self.info.regs();
+            let msr = regs.msr().read().0;
+            let mfsr = regs.mfsr().read().0;
+            let mcr = regs.mcr().read().0;
+            let mcfgr1 = regs.mcfgr1().read().0;
+            defmt::warn!(
+                "I2C recovery entry: base={:08x}, MSR={:08x}, MFSR={:08x}, MCR={:08x}, MCFGR1={:08x}",
+                regs.as_ptr() as usize,
+                msr,
+                mfsr,
+                mcr,
+                mcfgr1
+            );
+        }
 
         // Send a STOP. After an address NACK with empty TX FIFO and
         // autostop disabled, this releases the bus.
         //
-        // Important: `stop()` busy-waits on `is_tx_fifo_empty_or_error`,
-        // which returns true on *any* error (e.g., FEF raised because
+        // Important: `stop()` can return on an error (e.g., FEF raised because
         // the master was already in idle when STOP was queued). In
         // that case the STOP command may still be sitting in the TX
         // FIFO, ready to confuse the next transaction. Always reset
         // the FIFOs after the STOP attempt to guarantee a clean slate.
-        let _ = self.stop();
+        let _ = self.stop_with_snapshot(snapshot, dma);
         self.reset_fifos();
 
         // Clear any residual MSR flags raised by the recovery STOP
         // (FEF in particular) so the next transaction starts clean.
         let msr = self.info.regs().msr().read();
         self.info.regs().msr().write(|w| *w = msr);
+        if let Some(snapshot) = snapshot {
+            snapshot.finish();
+        }
     }
 
     /// Resets both TX and RX FIFOs dropping their contents.
@@ -865,7 +949,7 @@ impl<'d, M: Mode> I2c<'d, M> {
     /// Parses the controller status producing an
     /// appropriate `Result<(), Error>` variant.
     fn parse_status(&self, msr: &Msr) -> Result<(), IOError> {
-        if msr.alf() {
+        let result = if msr.alf() {
             Err(IOError::ArbitrationLoss)
         } else if msr.fef() {
             Err(IOError::FifoError)
@@ -875,7 +959,14 @@ impl<'d, M: Mode> I2c<'d, M> {
             Err(IOError::AddressNack)
         } else {
             Ok(())
+        };
+
+        #[cfg(feature = "defmt")]
+        if let Err(error) = result {
+            defmt::error!("I2C controller error: {:?}, MSR={:08x}", error, msr.0);
         }
+
+        result
     }
 
     /// Reads, parses and clears the controller status producing an
@@ -976,14 +1067,34 @@ impl<'d, M: Mode> I2c<'d, M> {
     /// waiting for the FIFO to become empty ensuring the command was
     /// sent.
     fn stop(&self) -> Result<(), IOError> {
+        let mut snapshot = self.begin_recovery_snapshot(Source::BlockingStop, 0, 0);
+        self.record_recovery_snapshot(&mut snapshot, Stage::Entry, None);
+        let result = self.stop_with_snapshot(&mut snapshot, None);
+        if let Some(snapshot) = snapshot {
+            snapshot.finish();
+        }
+        result
+    }
+
+    fn stop_with_snapshot(
+        &self,
+        snapshot: &mut Option<Capture<'_>>,
+        dma: Option<&DmaChannel<'_>>,
+    ) -> Result<(), IOError> {
         // Wait until we have space in the TxFIFO
         while self.is_tx_fifo_full() {}
 
         self.send_cmd(Cmd::STOP, 0);
+        self.record_recovery_snapshot(snapshot, Stage::StopQueued, dma);
 
         // Wait until STOP is observed on the bus. FIFO empty only means the
         // command was accepted by the controller, not that it completed.
-        while !self.is_stop_complete_or_error() {}
+        while !self.is_stop_complete_or_error() {
+            if snapshot.as_mut().is_some_and(Capture::poll) {
+                self.record_recovery_snapshot(snapshot, Stage::WaitingStop, dma);
+            }
+        }
+        self.record_recovery_snapshot(snapshot, Stage::StopWaitExited, dma);
 
         self.status_and_act()
     }
@@ -1575,11 +1686,20 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
         // own remediation; if we set the DropGuard earlier, the early `?`
         // return would invoke remediation a second time and corrupt
         // the controller state for the next transaction.
+        let read_len = read.len();
+        let receive_queued = Cell::new(0);
+        let pending_snapshot = Cell::new(None);
         let on_drop = DropGuard::new((), |()| {
+            let mut snapshot = pending_snapshot.take();
+            if snapshot.is_none() {
+                snapshot = self.begin_recovery_snapshot(Source::RxDma, read_len, receive_queued.get());
+                self.record_recovery_snapshot(&mut snapshot, Stage::Entry, Some(&self.mode.rx_dma));
+            }
             self.info.regs().mder().modify(|w| w.set_rdde(false));
             let _ = self.info.regs().mder().read();
             self.mode.rx_dma.stop();
-            self.remediation();
+            self.record_recovery_snapshot(&mut snapshot, Stage::DmaRetired, Some(&self.mode.rx_dma));
+            self.remediation_with_snapshot(&mut snapshot, Some(&self.mode.rx_dma));
         });
 
         // Drain the *entire* read with a single continuous DMA transfer
@@ -1621,6 +1741,7 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
                 let n = to_request.min(256);
                 self.send_cmd(Cmd::RECEIVE, (n - 1) as u8);
                 to_request -= n;
+                receive_queued.set(read_len - to_request);
             }
 
             // Re-arm interrupts every poll: the shared I2C ISR disables MIER on
@@ -1640,9 +1761,17 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
 
         cortex_m::asm::dsb();
 
+        if result.is_err() {
+            let mut snapshot = self.begin_recovery_snapshot(Source::RxDma, read_len, receive_queued.get());
+            self.record_recovery_snapshot(&mut snapshot, Stage::Entry, Some(&self.mode.rx_dma));
+            pending_snapshot.set(snapshot);
+        }
         self.info.regs().mder().modify(|w| w.set_rdde(false));
         let _ = self.info.regs().mder().read();
         self.mode.rx_dma.stop();
+        let mut snapshot = pending_snapshot.take();
+        self.record_recovery_snapshot(&mut snapshot, Stage::DmaRetired, Some(&self.mode.rx_dma));
+        pending_snapshot.set(snapshot);
 
         result?;
 
@@ -1681,10 +1810,13 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
         // Stop DMA before controller remediation so it cannot refill the
         // command FIFO after the FIFO reset.
         let on_drop = DropGuard::new((), |()| {
+            let mut snapshot = self.begin_recovery_snapshot(Source::TxDma, write.len(), 0);
+            self.record_recovery_snapshot(&mut snapshot, Stage::Entry, Some(&self.mode.tx_dma));
             self.info.regs().mder().modify(|w| w.set_tdde(false));
             let _ = self.info.regs().mder().read();
             self.mode.tx_dma.stop();
-            self.remediation();
+            self.record_recovery_snapshot(&mut snapshot, Stage::DmaRetired, Some(&self.mode.tx_dma));
+            self.remediation_with_snapshot(&mut snapshot, Some(&self.mode.tx_dma));
         });
 
         for chunk in write.chunks(DMA_MAX_TRANSFER_SIZE) {
@@ -1740,13 +1872,21 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
 
             // Ensure DMA writes are visible to CPU
             cortex_m::asm::dsb();
+            let mut snapshot = if result.is_err() {
+                let mut snapshot = self.begin_recovery_snapshot(Source::TxDma, write.len(), 0);
+                self.record_recovery_snapshot(&mut snapshot, Stage::Entry, Some(&self.mode.tx_dma));
+                snapshot
+            } else {
+                None
+            };
             // Cleanup
             self.info.regs().mder().modify(|w| w.set_tdde(false));
             let _ = self.info.regs().mder().read();
             self.mode.tx_dma.stop();
+            self.record_recovery_snapshot(&mut snapshot, Stage::DmaRetired, Some(&self.mode.tx_dma));
 
             if let Err(error) = result {
-                self.remediation();
+                self.remediation_with_snapshot(&mut snapshot, Some(&self.mode.tx_dma));
                 DropGuard::dismiss(on_drop);
                 return Err(error);
             }
